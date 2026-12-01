@@ -1,14 +1,3 @@
-"""ShakespearGPT: a small character-level GPT trained on tinyshakespeare.
-
-How to read this file (top to bottom):
-  1. Data       - download the text, turn characters into numbers (tokens).
-  2. Model      - a GPT: embeddings -> N transformer blocks -> predict the next character.
-  3. Training   - show the model random chunks of text and teach it to guess the next character.
-  4. Generation - feed the trained model a prompt and let it write the rest, one character at a time.
-
-The core idea of a language model: given the characters so far, output a probability for
-every possible next character. Training makes those probabilities match real Shakespeare.
-"""
 import argparse
 import math
 import os
@@ -40,18 +29,13 @@ def download_data(path=DATA_PATH, url=DATA_URL):
 
 
 class CharTokenizer:
-    """Maps each distinct character to an integer id and back.
-
-    Neural networks only understand numbers, so every character ('a', ',', '\\n', ...)
-    gets a unique integer. Tinyshakespeare has only 65 different characters, so the
-    "vocabulary" is tiny. (Real GPTs use sub-word pieces instead of single characters.)
-    """
+    """Maps each distinct character to an integer id and back. Tinyshakespeare has 65 different characters."""
 
     def __init__(self, text):
         self.chars = sorted(set(text))           # all distinct characters, in a fixed order
         self.vocab_size = len(self.chars)        # 65 for tinyshakespeare
         self.stoi = {c: i for i, c in enumerate(self.chars)}  # string -> integer
-        self.itos = {i: c for i, c in enumerate(self.chars)}  # integer -> string
+        self.itos = {i: c for i, c in enumerate(self.chars)}  # the inverse
 
     def encode(self, s):
         """Text -> list of integers."""
@@ -66,10 +50,9 @@ def prepare_data(val_fraction=0.1):
     """Return (tokenizer, train_ids, val_ids) as 1-D int64 tensors."""
     text = download_data()
     tok = CharTokenizer(text)
-    # The whole book becomes one long tensor of integers (~1.1 million of them).
+    # gives a long tensor of integers (1.1 million of them).
     data = torch.tensor(tok.encode(text), dtype=torch.long)
-    # Keep the last 10% aside as a validation set. The model never trains on it, so its loss
-    # there tells us whether the model really learned or just memorised the training text.
+    # Keep the last 10% aside as a validation set. 
     n = int(len(data) * (1 - val_fraction))
     return tok, data[:n], data[n:]
 
@@ -79,7 +62,7 @@ def prepare_data(val_fraction=0.1):
 # ============================================================================
 @dataclass
 class GPTConfig:
-    """All the size settings of the model in one place."""
+    """All the size settings."""
     vocab_size: int = 65    # number of distinct characters
     block_size: int = 256   # context length: how many previous characters the model can look at
     n_layer: int = 12       # number of stacked transformer blocks (depth)
@@ -121,7 +104,8 @@ class CausalSelfAttention(nn.Module):
         # future characters. PyTorch runs this in a fast, memory-efficient fused kernel.
         y = F.scaled_dot_product_attention(
             q, k, v, is_causal=True, dropout_p=self.dropout if self.training else 0.0
-        )
+        )#is_causal=True ensures that each character can only attend to previous characters, not future ones.
+
         # Glue the heads back together: (B, n_head, T, C // n_head) -> (B, T, C)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         return F.dropout(self.proj(y), self.dropout, self.training)
@@ -183,7 +167,7 @@ class GPT(nn.Module):
         # both directions, and it saves parameters.
         self.head.weight = self.tok_emb.weight
         self.apply(self._init_weights)
-        # Scale down the output projections of each block by the depth (GPT-2 trick), so the
+        # Scale down the output projections of each block by the depth (common trick but not necessary), so the
         # sum of 12 residual contributions doesn't blow up at the start of training.
         for name, p in self.named_parameters():
             if name.endswith("proj.weight"):
@@ -191,7 +175,7 @@ class GPT(nn.Module):
 
     @staticmethod
     def _init_weights(m):
-        """Start every layer with small random numbers (and zero biases)."""
+        """Start every layer with small random numbers (and zero biases): embeddings and linear layers."""
         if isinstance(m, nn.Linear):
             nn.init.normal_(m.weight, mean=0.0, std=0.02)
             if m.bias is not None:
@@ -214,9 +198,8 @@ class GPT(nn.Module):
         logits = self.head(self.ln_f(x))
         loss = None
         if targets is not None:
-            # Cross-entropy: how surprised the model was by the real next character.
-            # Lower is better. A random guess among 65 characters gives ln(65) = 4.17.
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+            # Cross-entropy: softmax the logits, then measure how far they are from the targets, then average  over all characters in the batch.
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1)) #dimensions (B*T, vocab_size) and targets(B*T)
         return logits, loss
 
     def num_params(self):
@@ -240,8 +223,8 @@ class GPT(nn.Module):
             if top_k is not None:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 logits[logits < v[:, [-1]]] = -float("inf")  # forbid everything outside the top k
-            # Scores -> probabilities (softmax), then draw one character at random from them.
-            idx = torch.cat([idx, torch.multinomial(F.softmax(logits, dim=-1), 1)], dim=1)
+            # Scores -> probabilities (softmax), then draw one character at random from them. (higher score = more likely to be drawn but still random)
+            idx = torch.cat([idx, torch.multinomial(F.softmax(logits, dim=-1), 1)], dim=1) 
         return idx
 
 
@@ -252,9 +235,7 @@ CKPT_PATH = os.path.join("checkpoints", "shakespeare_gpt.pt")  # where the best 
 
 
 def get_batch(data, block_size, batch_size, device):
-    """Pick batch_size random chunks of text. y is x shifted one character to the right.
-
-    Example with the chunk "Hello": x = "Hell", y = "ello". At every position the model must
+    """Pick batch_size number of random chunks of text. y is x shifted one character to the right. At every position the model must
     predict the character that comes next, so one chunk teaches it block_size predictions.
     """
     ix = torch.randint(len(data) - block_size - 1, (batch_size,))  # random start positions
@@ -263,7 +244,7 @@ def get_batch(data, block_size, batch_size, device):
     return x.to(device), y.to(device)
 
 
-@torch.no_grad()
+@torch.no_grad() # pas besoins du gradient pour l'évaluation
 def estimate_loss(model, splits, cfg, batch_size, device, amp_ctx, iters=50):
     """Average loss over `iters` random batches for both train and validation data.
 
@@ -291,12 +272,12 @@ def lr_at(step, args):
     """
     if step < args.warmup:
         return args.lr * (step + 1) / args.warmup
-    progress = (step - args.warmup) / max(1, args.max_steps - args.warmup)  # 0 -> 1
+    progress = (step - args.warmup) / max(1, args.max_steps - args.warmup)  # 0 warmup just  finished-> 1 training almost done
     return args.lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
 def train(args):
-    # Use the GPU if there is one (Colab T4), otherwise the much slower CPU.
+    # Use the GPU if there is one (Colab T4), otherwise the CPU.
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(1337)  # fixed seed so runs are reproducible
     tok, train_ids, val_ids = prepare_data()
@@ -306,11 +287,10 @@ def train(args):
     print(f"device: {device} | parameters: {model.num_params() / 1e6:.1f}M")
 
     # Mixed precision: do the maths in 16-bit floats on the GPU for speed and lower memory use.
-    # T4 (free Colab) has no bfloat16 support -> fp16 autocast + loss scaling. The GradScaler
-    # multiplies the loss by a big number so tiny fp16 gradients don't round down to zero.
+    # T4 (free Colab) has no bfloat16 support -> fp16 autocast + loss scaling.
     use_amp = device == "cuda"
-    amp_ctx = torch.autocast(device_type="cuda", dtype=torch.float16) if use_amp else nullcontext()
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    amp_ctx = torch.autocast(device_type="cuda", dtype=torch.float16) if use_amp else nullcontext() #for computer with no GPU, just do normal 32-bit math
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)# multiplies the loss by a big number so tiny fp16 gradients don't round down to zero.
     # AdamW = the optimiser that updates the weights. weight_decay gently pulls weights toward
     # zero, another guard against overfitting.
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
@@ -345,10 +325,10 @@ def train(args):
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # cap huge updates (stability)
         scaler.step(opt)                               # 5. update the weights
-        scaler.update()
+        scaler.update()                                #adjust the loss scaling for next iteration.
     print(f"best val loss: {best_val:.4f} (checkpoint: {CKPT_PATH})")
 
-
+CKhat
 # ============================================================================
 # 4. GENERATION
 # ============================================================================
@@ -370,7 +350,7 @@ def generate_text(args):
 # COMMAND-LINE INTERFACE
 # ============================================================================
 def main():
-    """Two sub-commands: `train` and `generate` (see the README for examples)."""
+    """Two sub-commands: `train` and `generate`."""
     p = argparse.ArgumentParser(description="ShakespearGPT: char-level GPT on tinyshakespeare")
     sub = p.add_subparsers(dest="cmd", required=True)
 
