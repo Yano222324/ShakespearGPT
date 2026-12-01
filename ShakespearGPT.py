@@ -328,7 +328,6 @@ def train(args):
         scaler.update()                                #adjust the loss scaling for next iteration.
     print(f"best val loss: {best_val:.4f} (checkpoint: {CKPT_PATH})")
 
-CKhat
 # ============================================================================
 # 4. GENERATION
 # ============================================================================
