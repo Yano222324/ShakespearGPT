@@ -1,0 +1,1087 @@
+% ShakespearGPT - complete documentation of the model and of every part of the code.
+% Compile with:  pdflatex ShakespearGPT_Documentation.tex   (run twice for the table of contents)
+% or upload this single file to Overleaf.
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{hyperref}
+
+\definecolor{accent}{HTML}{7B1E3A}
+\definecolor{codebg}{HTML}{F6F7F9}
+\definecolor{codekw}{HTML}{0B5CAD}
+\definecolor{codecm}{HTML}{5C7A5C}
+\definecolor{codestr}{HTML}{A0522D}
+\definecolor{boxblue}{HTML}{DBE9F6}
+\definecolor{boxgreen}{HTML}{DFF1E3}
+\definecolor{boxamber}{HTML}{FBECCB}
+\definecolor{boxgrey}{HTML}{ECEFF1}
+
+\hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,
+  pdftitle={ShakespearGPT: model and code documentation}}
+
+\lstdefinestyle{py}{
+  language=Python,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecm}\itshape,
+  stringstyle=\color{codestr},
+  backgroundcolor=\color{codebg},
+  frame=single, rulecolor=\color{boxgrey},
+  breaklines=true, columns=fullflexible, keepspaces=true,
+  showstringspaces=false, aboveskip=0.8em, belowskip=0.6em,
+  xleftmargin=0.5em, xrightmargin=0.5em
+}
+\lstset{style=py}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{3em}
+\setlength{\parskip}{0.55em}
+\setlist{itemsep=0.2em,topsep=0.3em}
+
+\newcommand{\vect}[1]{\mathbf{#1}}
+\title{\textbf{\color{accent} ShakespearGPT}\\[0.3em]
+  \large A character-level GPT: theory, architecture and a line-by-line walk-through of the code}
+\author{Project documentation}
+\date{}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Introduction}
+% =====================================================================
+ShakespearGPT is a small \emph{decoder-only transformer} language model, the same family of models as
+GPT-2 and ChatGPT, written in about 400 lines of PyTorch in a single file, \code{ShakespearGPT.py}.
+It is trained on the ``tinyshakespeare'' corpus (about 1.1~million characters of Shakespeare's plays) and
+learns to continue a piece of text one character at a time.
+
+This document has two goals:
+\begin{enumerate}
+  \item explain \emph{the model}: the mathematics of language modelling, of attention and of training;
+  \item explain \emph{the code}: every function and class of \code{ShakespearGPT.py}, in the order in which they
+        appear in the file, with the shape of the data at each step.
+\end{enumerate}
+
+\paragraph{Default configuration.}
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Quantity & Symbol & Value \\
+\midrule
+Vocabulary size (distinct characters) & $V$ & 65 \\
+Context length (\code{block\_size}) & $T$ & 256 \\
+Number of transformer blocks (\code{n\_layer}) & $L$ & 12 \\
+Number of attention heads (\code{n\_head}) & $H$ & 8 \\
+Embedding width (\code{n\_embd}) & $C$ & 768 \\
+Head dimension & $d_h = C/H$ & 96 \\
+Dropout probability & $p$ & 0.2 \\
+Batch size & $B$ & 32 \\
+Total parameters & & 85\,302\,528 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% =====================================================================
+\section{The theory behind the model}
+% =====================================================================
+\subsection{What is a language model?}
+A text is a sequence of tokens $x_1, x_2, \dots, x_N$. Here a token is one character. A language model assigns a
+probability to every possible sequence. By the chain rule of probability this joint probability can always be
+written as a product of ``next token'' probabilities:
+\begin{equation}
+  P(x_1,\dots,x_N) \;=\; \prod_{t=1}^{N} P\bigl(x_t \mid x_1,\dots,x_{t-1}\bigr).
+  \label{eq:chain}
+\end{equation}
+The model, with parameters $\theta$, is a function $p_\theta(\,\cdot \mid x_{<t})$ that takes the previous characters
+and outputs a probability distribution over the $V=65$ possible next characters. Everything in the code serves
+this single purpose.
+
+\subsection{Training objective: cross-entropy}
+Given a training text, we want the model to give a high probability to the character that really came next. For
+one position the loss is the negative log-probability of the true character $y_t$:
+\begin{equation}
+  \ell_t \;=\; -\log p_\theta\bigl(y_t \mid x_{\le t}\bigr),
+  \qquad
+  \mathcal{L} \;=\; \frac{1}{BT}\sum_{b=1}^{B}\sum_{t=1}^{T}\ell_{b,t}.
+  \label{eq:loss}
+\end{equation}
+This is the \emph{cross-entropy} loss; it is $0$ if the model is certain and right, and grows when the model is
+surprised. A model that knows nothing gives every character the probability $1/65$, so its loss is
+$\ln 65 \approx 4.17$. This is the value the loss starts near (the first measured loss was $4.27$), and it is the
+reference to keep in mind when reading training logs. A loss $\mathcal{L}$ also has an intuitive meaning: the
+model is on average as unsure as if it had to choose between $e^{\mathcal{L}}$ equally likely characters
+(for $\mathcal{L}=1.47$, about $4.3$ characters).
+
+\subsection{From scores to probabilities: softmax}
+The network outputs, for each position, a vector of $V$ real numbers $\vect{z}$ called \emph{logits}. Softmax turns them
+into probabilities that are positive and sum to one:
+\begin{equation}
+  \operatorname{softmax}(\vect{z})_i \;=\; \frac{e^{z_i}}{\sum_{j=1}^{V} e^{z_j}}.
+  \label{eq:softmax}
+\end{equation}
+
+\subsection{Why a transformer?}
+To predict the next character well, the model must use information from earlier characters: which word is being
+spelled, who is speaking, how long the current line is. A transformer lets \emph{every position look directly at
+every earlier position} through a mechanism called self-attention (Section~\ref{sec:attention}), instead of passing
+information along one step at a time as a recurrent network does. All positions of a text window are processed in
+parallel, which is what makes training fast on a GPU.
+
+% =====================================================================
+\section{Overview of the architecture}
+% =====================================================================
+Figure~\ref{fig:overview} shows how a batch of text flows through the model. At every stage the data is a tensor;
+the shape is written on the right. $B$ is the batch size, $T$ the number of characters per text window and $C=768$
+the embedding width.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=0.55cm,
+  box/.style={draw=black!45, rounded corners=3pt, minimum width=6.2cm, minimum height=0.85cm,
+              align=center, font=\small},
+  shp/.style={font=\small\bfseries\color{accent}, anchor=west},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, black!60}]
+  \node[box, fill=boxgrey] (inp) {Input characters};
+  \node[box, fill=boxgrey, below=of inp] (tok) {Tokenizer: characters $\to$ integers};
+  \node[box, fill=boxamber, below=of tok] (emb) {Token embedding $+$ position embedding};
+  \node[box, fill=boxgrey, below=of emb] (drop) {Dropout (training only)};
+  \node[box, fill=boxblue, below=of drop] (blk) {$L=12$ transformer blocks\\[-1pt]{\footnotesize attention $+$ MLP, residual connections}};
+  \node[box, fill=boxgrey, below=of blk] (lnf) {Final LayerNorm};
+  \node[box, fill=boxgreen, below=of lnf] (head) {Output head (linear, tied with token embedding)};
+  \node[box, fill=boxgreen, below=of head] (sm) {Softmax $\to$ probability of each next character};
+  \foreach \a/\b in {inp/tok,tok/emb,emb/drop,drop/blk,blk/lnf,lnf/head,head/sm}
+    \draw[arr] (\a) -- (\b);
+  \node[shp] at ($(inp.east)+(0.4,0)$) {$(B,T)$ characters};
+  \node[shp] at ($(tok.east)+(0.4,0)$) {$(B,T)$ integers};
+  \node[shp] at ($(emb.east)+(0.4,0)$) {$(B,T,768)$};
+  \node[shp] at ($(drop.east)+(0.4,0)$) {$(B,T,768)$};
+  \node[shp] at ($(blk.east)+(0.4,0)$) {$(B,T,768)$};
+  \node[shp] at ($(lnf.east)+(0.4,0)$) {$(B,T,768)$};
+  \node[shp] at ($(head.east)+(0.4,0)$) {$(B,T,65)$ logits};
+  \node[shp] at ($(sm.east)+(0.4,0)$) {$(B,T,65)$ probabilities};
+\end{tikzpicture}
+\caption{Forward pass of ShakespearGPT.}
+\label{fig:overview}
+\end{figure}
+
+In equations, with $\vect{E}\in\mathbb{R}^{V\times C}$ the token embedding table and
+$\vect{P}\in\mathbb{R}^{T\times C}$ the position embedding table:
+\begin{align}
+  \vect{h}^{(0)}_t &= \operatorname{Dropout}\bigl(\vect{E}[x_t] + \vect{P}[t]\bigr), \label{eq:embed}\\
+  \vect{h}^{(\ell)} &= \operatorname{Block}_\ell\bigl(\vect{h}^{(\ell-1)}\bigr), \qquad \ell = 1,\dots,L, \label{eq:blocks}\\
+  \vect{z}_t &= \operatorname{LN}_f\bigl(\vect{h}^{(L)}_t\bigr)\,\vect{E}^{\top}, \label{eq:logits}\\
+  p_\theta(\cdot \mid x_{\le t}) &= \operatorname{softmax}(\vect{z}_t). \label{eq:probs}
+\end{align}
+Equation~\eqref{eq:logits} uses the \emph{same} matrix $\vect{E}$ as the input embedding. This is called
+\emph{weight tying}.
+
+% =====================================================================
+\section{Code walk-through}
+% =====================================================================
+The file is organised in four sections plus a command-line interface: \textbf{1.~Data}, \textbf{2.~Model},
+\textbf{3.~Training}, \textbf{4.~Generation}. This chapter follows that order.
+
+% ---------------------------------------------------------------------
+\subsection{Imports and constants}
+% ---------------------------------------------------------------------
+\begin{lstlisting}
+import argparse
+import math
+import os
+import time
+import urllib.request
+from contextlib import nullcontext
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+DATA_URL = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
+DATA_PATH = os.path.join("data", "input.txt")
+\end{lstlisting}
+
+\begin{description}[style=nextline,leftmargin=1.2em]
+  \item[\code{argparse}] builds the command-line interface (\code{train} and \code{generate} commands).
+  \item[\code{math}] provides \code{sqrt} and \code{cos}, used for initialisation and for the learning-rate schedule.
+  \item[\code{os}] file and directory handling (\code{os.path.join}, \code{os.makedirs}).
+  \item[\code{time}] measures the elapsed training time shown in the log.
+  \item[\code{urllib.request}] downloads the dataset using only the standard library.
+  \item[\code{nullcontext}] a context manager that does nothing; it replaces the mixed-precision context on the CPU.
+  \item[\code{dataclass}] a decorator that turns a class of fields into a configuration object with almost no code.
+  \item[\code{torch}] the tensor library and automatic differentiation engine.
+  \item[\code{nn}] layers (\code{nn.Linear}, \code{nn.Embedding}, \code{nn.LayerNorm}) and the base class \code{nn.Module}.
+  \item[\code{F}] functional operations without parameters (\code{F.gelu}, \code{F.softmax}, \code{F.dropout}, \dots).
+  \item[\code{DATA\_URL}, \code{DATA\_PATH}] where the corpus comes from and where it is stored locally
+        (\code{data/input.txt}).
+\end{description}
+
+% ---------------------------------------------------------------------
+\subsection{Section 1: Data}
+% ---------------------------------------------------------------------
+\subsubsection{\texttt{download\_data}}
+\begin{lstlisting}
+def download_data(path=DATA_PATH, url=DATA_URL):
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        print(f"Downloading {url} ...")
+        urllib.request.urlretrieve(url, path)
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+\end{lstlisting}
+If the file is not already on disk, the function creates the \code{data/} folder (\code{exist\_ok=True} avoids an
+error if it already exists) and downloads the text. In every case it then reads the whole file into one Python
+string and returns it. Downloading only once means later runs start instantly. The corpus is about 1.1~MB, that is
+1\,115\,394 characters.
+
+\subsubsection{\texttt{CharTokenizer}}
+\begin{lstlisting}
+class CharTokenizer:
+    def __init__(self, text):
+        self.chars = sorted(set(text))
+        self.vocab_size = len(self.chars)
+        self.stoi = {c: i for i, c in enumerate(self.chars)}
+        self.itos = {i: c for i, c in enumerate(self.chars)}
+
+    def encode(self, s):
+        return [self.stoi[c] for c in s]
+
+    def decode(self, ids):
+        return "".join(self.itos[i] for i in ids)
+\end{lstlisting}
+A neural network works on numbers, so each character must be mapped to an integer. The tokenizer collects the set
+of distinct characters in the text, sorts them (so the numbering is deterministic), and builds two dictionaries:
+\code{stoi} (``string to integer'') and \code{itos} (``integer to string''). For tinyshakespeare there are
+$V=65$ characters: 52 letters, the space, the newline, and 11 other symbols (punctuation and the digit 3).
+\code{encode} turns a string into a list of integers and \code{decode} does the reverse. For example, with the
+alphabetical numbering, \code{encode("Hi")} gives \code{[20, 47]}.
+
+This is the simplest possible tokenizer. Production models such as GPT-2 use sub-word pieces (byte-pair
+encoding) with a vocabulary of about 50\,000 entries, so that one token covers several characters. The price of
+characters is longer sequences and the need to learn spelling.
+
+\subsubsection{\texttt{prepare\_data}}
+\begin{lstlisting}
+def prepare_data(val_fraction=0.1):
+    text = download_data()
+    tok = CharTokenizer(text)
+    data = torch.tensor(tok.encode(text), dtype=torch.long)
+    n = int(len(data) * (1 - val_fraction))
+    return tok, data[:n], data[n:]
+\end{lstlisting}
+The function chains the previous steps: it loads the text, builds the tokenizer, and converts the \emph{whole}
+corpus into one long one-dimensional tensor of 64-bit integers (\code{torch.long}, required by the embedding
+layer). The last 10\% of the text is kept aside as a \emph{validation set}:
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Split & Characters \\
+\midrule
+Training (first 90\%) & 1\,003\,854 \\
+Validation (last 10\%) & 111\,540 \\
+\bottomrule
+\end{tabular}
+\end{center}
+The model never learns from the validation part. Its loss there is the honest measure of how well the model
+generalises to text it has not memorised. The split is contiguous (the end of the book), not random, so the
+validation text is genuinely different passages.
+
+% ---------------------------------------------------------------------
+\subsection{Section 2: Model}
+% ---------------------------------------------------------------------
+\subsubsection{\texttt{GPTConfig}}
+\begin{lstlisting}
+@dataclass
+class GPTConfig:
+    vocab_size: int = 65
+    block_size: int = 256
+    n_layer: int = 12
+    n_head: int = 8
+    n_embd: int = 768
+    dropout: float = 0.2
+\end{lstlisting}
+A \code{dataclass} is a class that is only a bundle of named fields with default values; Python generates the
+constructor automatically. It is passed to every layer so that the size of the model is defined in one place.
+\begin{itemize}
+  \item \code{vocab\_size}: number of distinct characters, replaced by the real value from the tokenizer in
+        \code{train}.
+  \item \code{block\_size}: the \emph{context length} $T$, the maximum number of previous characters the model can
+        see. It is also the number of rows of the position embedding table.
+  \item \code{n\_layer}: number of stacked transformer blocks (depth).
+  \item \code{n\_head}: attention heads per block.
+  \item \code{n\_embd}: width $C$ of the vector representing each character. It must be divisible by
+        \code{n\_head} (checked by an \code{assert}).
+  \item \code{dropout}: probability of zeroing a value during training.
+\end{itemize}
+
+\subsubsection{\texttt{CausalSelfAttention}}\label{sec:attention}
+Self-attention is the mechanism by which characters exchange information. From the current vector
+$\vect{x}_t\in\mathbb{R}^C$ of every position, three vectors are computed by learned linear maps:
+a \emph{query} $\vect{q}_t$ (what this position looks for), a \emph{key} $\vect{k}_t$ (what it offers to be found
+by) and a \emph{value} $\vect{v}_t$ (the information it passes on). Stacking the positions into matrices
+$\vect{Q},\vect{K},\vect{V}\in\mathbb{R}^{T\times d}$, attention is
+\begin{equation}
+  \operatorname{Attention}(\vect{Q},\vect{K},\vect{V})
+  \;=\; \operatorname{softmax}\!\Bigl(\frac{\vect{Q}\vect{K}^{\top}}{\sqrt{d_h}} + \vect{M}\Bigr)\vect{V},
+  \qquad
+  M_{ij}=\begin{cases}0 & j\le i,\\ -\infty & j>i.\end{cases}
+  \label{eq:attention}
+\end{equation}
+\begin{itemize}
+  \item $\vect{Q}\vect{K}^{\top}$ is a $T\times T$ matrix whose entry $(i,j)$ is the dot product of the query of
+        position $i$ with the key of position $j$: how well $j$ matches what $i$ is looking for.
+  \item Dividing by $\sqrt{d_h}$ ($d_h=96$) keeps the dot products from growing with the dimension, which would
+        push the softmax into regions where its gradient vanishes.
+  \item The \emph{causal mask} $\vect{M}$ adds $-\infty$ to every entry above the diagonal. After softmax those
+        entries become exactly $0$: position $i$ cannot see positions after it. This is essential in training, where
+        the whole window is processed at once; without the mask a character could simply read the answer.
+  \item Softmax is taken over each row, so every position obtains weights summing to one over the characters it may
+        see, and its output is the corresponding weighted average of the value vectors.
+\end{itemize}
+For a window of five characters the mask is
+\[
+\vect{M}=\begin{pmatrix}
+0 & -\infty & -\infty & -\infty & -\infty\\
+0 & 0 & -\infty & -\infty & -\infty\\
+0 & 0 & 0 & -\infty & -\infty\\
+0 & 0 & 0 & 0 & -\infty\\
+0 & 0 & 0 & 0 & 0
+\end{pmatrix}.
+\]
+
+\paragraph{Multi-head attention.} The width $C$ is split into $H=8$ heads of dimension $d_h=96$. Each head has its own
+queries, keys and values and computes its own attention pattern, so different heads can specialise (for example one
+following the previous letters of the current word, another following who is speaking). The outputs of the heads are
+concatenated and mixed by a final linear map $\vect{W}_O$:
+\begin{equation}
+  \operatorname{MHA}(\vect{X}) = \operatorname{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_H)\,\vect{W}_O .
+\end{equation}
+
+\paragraph{The code.}
+\begin{lstlisting}
+class CausalSelfAttention(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        assert cfg.n_embd % cfg.n_head == 0
+        self.n_head = cfg.n_head
+        self.qkv = nn.Linear(cfg.n_embd, 3 * cfg.n_embd)
+        self.proj = nn.Linear(cfg.n_embd, cfg.n_embd)
+        self.dropout = cfg.dropout
+
+    def forward(self, x):
+        B, T, C = x.shape
+        q, k, v = self.qkv(x).split(C, dim=2)
+        q, k, v = (t.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+                   for t in (q, k, v))
+        y = F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, dropout_p=self.dropout if self.training else 0.0)
+        y = y.transpose(1, 2).contiguous().view(B, T, C)
+        return F.dropout(self.proj(y), self.dropout, self.training)
+\end{lstlisting}
+
+\begin{description}[style=nextline,leftmargin=1.2em]
+  \item[\code{nn.Module} and \code{super().\_\_init\_\_()}] every PyTorch layer inherits from \code{nn.Module}, which
+        tracks the parameters automatically. The parent constructor must be called first.
+  \item[\code{self.qkv = nn.Linear(C, 3C)}] one linear layer computes the query, key and value at once. Its weight
+        has shape $(3C, C)$ and its bias has $3C$ entries: $768\cdot2304+2304 = 1\,771\,776$ parameters.
+  \item[\code{self.proj = nn.Linear(C, C)}] the output map $\vect{W}_O$ that mixes the heads
+        ($590\,592$ parameters).
+  \item[\code{x.shape}] the input has shape $(B,T,C)$: batch, positions, width.
+  \item[\code{.split(C, dim=2)}] cuts the $3C$ output into three tensors $\vect{q},\vect{k},\vect{v}$ of shape
+        $(B,T,C)$.
+  \item[\code{.view(B, T, n\_head, C//n\_head).transpose(1, 2)}] first reshapes the last dimension into
+        $H$ groups of $d_h$, then swaps the position and head axes, giving shape $(B,H,T,d_h)$. This lets one
+        batched matrix multiplication compute all heads and all batch elements at once.
+  \item[\code{F.scaled\_dot\_product\_attention(...)}] computes Equation~\eqref{eq:attention}.
+        \code{is\_causal=True} applies the mask $\vect{M}$; \code{dropout\_p} applies dropout to the attention weights,
+        only in training mode (\code{self.training}). PyTorch fuses the whole computation into one memory-efficient
+        kernel, so the $T\times T$ matrix need not be stored.
+  \item[Merging the heads] \code{y.transpose(1, 2).contiguous().view(B, T, C)} undoes the head split: back to $(B,T,H,d_h)$ and then
+        concatenated into $(B,T,C)$. \code{.contiguous()} is required because \code{transpose} only changes how the
+        memory is read, and \code{.view} needs a contiguous layout.
+  \item[\code{F.dropout(self.proj(y), ...)}] applies the output map and then dropout on the result.
+\end{description}
+
+\subsubsection{\texttt{MLP}}
+\begin{lstlisting}
+class MLP(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd)
+        self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd)
+        self.dropout = cfg.dropout
+
+    def forward(self, x):
+        x = self.proj(F.gelu(self.fc(x)))
+        return F.dropout(x, self.dropout, self.training)
+\end{lstlisting}
+Attention moves information \emph{between} positions; the MLP (multi-layer perceptron, here with one hidden layer)
+then processes each position \emph{independently}:
+\begin{equation}
+  \operatorname{MLP}(\vect{x}) = \vect{W}_2\,\operatorname{GELU}(\vect{W}_1\vect{x}+\vect{b}_1)+\vect{b}_2,
+  \qquad \vect{W}_1\in\mathbb{R}^{4C\times C},\ \vect{W}_2\in\mathbb{R}^{C\times 4C}.
+\end{equation}
+The hidden layer is four times wider ($3072$ units) than the model width, the standard transformer ratio. The GELU
+non-linearity is
+\begin{equation}
+  \operatorname{GELU}(x) = x\,\Phi(x),
+\end{equation}
+where $\Phi$ is the cumulative distribution function of the standard normal distribution: a smooth version of the
+ReLU. Without a non-linearity, two stacked linear layers would collapse into a single linear map and the network
+could not represent complex functions. Here \code{self.fc} is the expansion ($2\,362\,368$ parameters),
+\code{self.proj} the contraction back to $C$ ($2\,360\,064$), followed by dropout.
+
+\subsubsection{\texttt{Block}}
+\begin{lstlisting}
+class Block(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(cfg.n_embd)
+        self.attn = CausalSelfAttention(cfg)
+        self.ln2 = nn.LayerNorm(cfg.n_embd)
+        self.mlp = MLP(cfg)
+
+    def forward(self, x):
+        x = x + self.attn(self.ln1(x))
+        return x + self.mlp(self.ln2(x))
+\end{lstlisting}
+A block combines the two sublayers with two techniques that make deep networks trainable.
+\begin{equation}
+  \vect{x}' = \vect{x} + \operatorname{MHA}\bigl(\operatorname{LN}_1(\vect{x})\bigr),
+  \qquad
+  \vect{y} = \vect{x}' + \operatorname{MLP}\bigl(\operatorname{LN}_2(\vect{x}')\bigr).
+  \label{eq:block}
+\end{equation}
+\begin{itemize}
+  \item \textbf{Residual connections} (the ``$\vect{x}+\dots$''): the output of a sublayer is \emph{added} to its
+        input instead of replacing it. The input can therefore flow unchanged through all $12$ blocks, and the
+        gradient has a direct path back during training. Each block only has to learn a small \emph{correction}.
+  \item \textbf{Layer normalisation} rescales each position's vector to zero mean and unit variance, then applies
+        a learned scale $\boldsymbol{\gamma}$ and shift $\boldsymbol{\beta}$:
+        \begin{equation}
+          \operatorname{LN}(\vect{x}) = \boldsymbol{\gamma}\odot\frac{\vect{x}-\mu}{\sqrt{\sigma^2+\varepsilon}}+\boldsymbol{\beta}.
+        \end{equation}
+        It keeps the magnitude of the activations stable from layer to layer.
+  \item \textbf{Pre-norm.} The normalisation is applied \emph{before} each sublayer, inside the residual branch
+        (as in GPT-2), rather than after the addition. This gives smoother gradients in deep stacks.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=0.5cm,
+  box/.style={draw=black!45, rounded corners=3pt, minimum width=4.4cm, minimum height=0.8cm,
+              align=center, font=\small},
+  plus/.style={draw=accent, circle, inner sep=1pt, font=\small\bfseries\color{accent}, fill=white},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, black!60},
+  skiparr/.style={-{Stealth[length=2.2mm]}, thick, accent}]
+  \node[box, fill=boxgrey] (xin) {$\vect{x}$ (input)};
+  \node[box, fill=boxgrey, below=of xin] (ln1) {LayerNorm 1};
+  \node[box, fill=boxblue, below=of ln1] (att) {Causal self-attention ($8$ heads)};
+  \node[plus, below=0.55cm of att] (p1) {+};
+  \node[box, fill=boxgrey, below=0.55cm of p1] (ln2) {LayerNorm 2};
+  \node[box, fill=boxgreen, below=of ln2] (mlp) {MLP ($768\to3072\to768$)};
+  \node[plus, below=0.55cm of mlp] (p2) {+};
+  \node[box, fill=boxgrey, below=0.55cm of p2] (xout) {$\vect{y}$ (to next block)};
+  \foreach \a/\b in {xin/ln1,ln1/att,att/p1,p1/ln2,ln2/mlp,mlp/p2,p2/xout}
+    \draw[arr] (\a) -- (\b);
+  \draw[skiparr] ($(xin.south)+(0,-0.12)$) -- ++(-3.1,0) |- (p1.west);
+  \draw[skiparr] ($(p1.south)+(0,-0.12)$) -- ++(-3.1,0) |- (p2.west);
+\end{tikzpicture}
+\caption{One transformer block. The red lines are the residual (skip) connections.}
+\end{figure}
+
+\subsubsection{\texttt{GPT.\_\_init\_\_}}
+\begin{lstlisting}
+class GPT(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.n_embd)
+        self.pos_emb = nn.Embedding(cfg.block_size, cfg.n_embd)
+        self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layer))
+        self.ln_f = nn.LayerNorm(cfg.n_embd)
+        self.head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
+        self.head.weight = self.tok_emb.weight
+        self.apply(self._init_weights)
+        for name, p in self.named_parameters():
+            if name.endswith("proj.weight"):
+                nn.init.normal_(p, mean=0.0,
+                                std=0.02 / math.sqrt(2 * cfg.n_layer))
+\end{lstlisting}
+\begin{description}[style=nextline,leftmargin=1.2em]
+  \item[\code{self.tok\_emb = nn.Embedding(V, C)}] a lookup table of shape $65\times768$. Row $i$ is the learned
+        vector for character number $i$. It answers ``\emph{which} character is this?''
+  \item[\code{self.pos\_emb = nn.Embedding(T, C)}] a table of shape $256\times768$, one learned vector per position
+        $0,\dots,255$. Attention itself is blind to order (permuting the characters would only permute the
+        outputs), so the position must be injected explicitly. It answers ``\emph{where} is it?''
+        These positions are \emph{learned}, not computed by a formula, so the model cannot be run on windows longer
+        than \code{block\_size}.
+  \item[\code{self.blocks = nn.ModuleList(...)}] the stack of $12$ blocks. \code{ModuleList} registers them so their
+        parameters are tracked (a plain Python list would not).
+  \item[\code{self.ln\_f}] the final layer normalisation, applied after the last block.
+  \item[\code{self.head}] the output layer: a linear map $C\to V$ without bias, which produces one score (logit) per
+        possible next character.
+  \item[\code{self.head.weight = self.tok\_emb.weight}] \textbf{weight tying}: both layers now share \emph{one}
+        parameter tensor. The same table is used to read a character in and to score a character out. This is
+        natural (a character's representation should mean the same thing in both directions), saves
+        $65\cdot768 = 49\,920$ parameters, and typically helps small models.
+  \item[\code{self.apply(self.\_init\_weights)}] calls the initialiser below on every sub-module.
+  \item[The \code{for} loop on \code{proj.weight}] re-initialises the output projection of every attention layer
+        and every MLP with a smaller standard deviation $0.02/\sqrt{2L}$. Each block adds two contributions to the
+        residual stream, so $2L=24$ contributions accumulate across the network. Variances of independent
+        contributions add, so dividing the standard deviation by $\sqrt{2L}$ keeps the total at the scale of a single
+        layer and avoids huge activations at the start of training. This is the GPT-2 initialisation.
+\end{description}
+
+\subsubsection{\texttt{\_init\_weights}}
+\begin{lstlisting}
+    @staticmethod
+    def _init_weights(m):
+        if isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+        elif isinstance(m, nn.Embedding):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+\end{lstlisting}
+Every linear layer and embedding starts with weights drawn from a normal distribution with mean $0$ and standard
+deviation $0.02$, and biases at zero. The weights must be random (if they were all equal, all neurons would learn
+the same thing) and small (so the initial predictions are nearly uniform and the initial loss is close to
+$\ln 65$). \code{@staticmethod} means the function does not use \code{self}; \code{isinstance} selects the rule
+by layer type. LayerNorm layers keep PyTorch's default ($\gamma=1,\ \beta=0$).
+
+\subsubsection{\texttt{GPT.forward}}
+\begin{lstlisting}
+    def forward(self, idx, targets=None):
+        B, T = idx.shape
+        pos = torch.arange(T, device=idx.device)
+        x = F.dropout(self.tok_emb(idx) + self.pos_emb(pos),
+                      self.cfg.dropout, self.training)
+        for block in self.blocks:
+            x = block(x)
+        logits = self.head(self.ln_f(x))
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)),
+                                   targets.view(-1))
+        return logits, loss
+\end{lstlisting}
+\begin{enumerate}[leftmargin=1.6em]
+  \item \code{idx} has shape $(B,T)$: integer character numbers.
+  \item \code{pos = torch.arange(T)} is $[0,1,\dots,T-1]$, created on the same device (CPU or GPU) as the data.
+  \item \code{self.tok\_emb(idx)} has shape $(B,T,C)$; \code{self.pos\_emb(pos)} has shape $(T,C)$ and is
+        \emph{broadcast} (copied) across the batch. Their sum implements Equation~\eqref{eq:embed}; dropout is then
+        applied.
+  \item The loop applies the $12$ blocks in order (Equation~\eqref{eq:blocks}).
+  \item \code{self.head(self.ln\_f(x))} gives the logits, shape $(B,T,V)$ (Equation~\eqref{eq:logits}).
+  \item If \code{targets} is provided, the loss of Equation~\eqref{eq:loss} is computed.
+        \code{F.cross\_entropy} expects scores of shape $(N,V)$ and labels of shape $(N)$, so both are flattened
+        with \code{.view(-1, \dots)} to $N=BT$ rows. It applies a numerically stable log-softmax internally, which is
+        why the model returns raw logits and \emph{not} probabilities.
+\end{enumerate}
+The function returns \code{(logits, loss)}; \code{loss} is \code{None} during generation, when no target exists.
+
+\subsubsection{\texttt{num\_params}}
+\begin{lstlisting}
+    def num_params(self):
+        return sum(p.numel() for p in self.parameters())
+\end{lstlisting}
+Adds up the number of elements of every parameter tensor. Because of weight tying, the shared embedding is counted
+once. The result for the default configuration is $85{,}302{,}528$ (printed as \code{85.3M}). Section~\ref{sec:params}
+shows where those parameters are.
+
+\subsubsection{\texttt{GPT.generate}}
+\begin{lstlisting}
+    @torch.no_grad()
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+        self.eval()
+        for _ in range(max_new_tokens):
+            logits, _ = self(idx[:, -self.cfg.block_size:])
+            logits = logits[:, -1, :] / max(temperature, 1e-6)
+            if top_k is not None:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < v[:, [-1]]] = -float("inf")
+            idx = torch.cat(
+                [idx, torch.multinomial(F.softmax(logits, dim=-1), 1)], dim=1)
+        return idx
+\end{lstlisting}
+Text is produced \emph{autoregressively}: predict one character, append it, feed the longer text back, repeat.
+\begin{description}[style=nextline,leftmargin=1.2em]
+  \item[\code{@torch.no\_grad()}] disables gradient tracking, which is only needed for training: less memory, faster.
+  \item[\code{self.eval()}] switches dropout off (\code{self.training} becomes \code{False}).
+  \item[\code{idx[:, -block\_size:]}] the model has only $256$ position embeddings, so only the most recent
+        $256$ characters are used as context.
+  \item[\code{logits[:, -1, :]}] only the prediction made after the \emph{last} character is needed.
+  \item[Temperature $\tau$] the logits are divided by $\tau$ before softmax:
+        \begin{equation}
+          p_i(\tau) = \frac{e^{z_i/\tau}}{\sum_j e^{z_j/\tau}} .
+        \end{equation}
+        With $\tau<1$ the distribution becomes sharper (safer, more repetitive text); with $\tau>1$ it becomes flatter
+        (more surprising, more errors); $\tau\to0$ always picks the most likely character. \code{max(temperature,
+        1e-6)} avoids a division by zero.
+  \item[Top-$k$ sampling] \code{torch.topk} returns the $k$ largest scores; every score below the $k$-th largest is
+        set to $-\infty$, so its probability after softmax is exactly $0$. This removes the long tail of very unlikely
+        characters that would otherwise be drawn occasionally and produce typos. (If several scores tie with the
+        $k$-th, all of them are kept.)
+  \item[\code{torch.multinomial(probs, 1)}] draws one character at random according to the probabilities. Sampling
+        (rather than always taking the maximum) makes the text varied and avoids loops.
+  \item[\code{torch.cat([...], dim=1)}] appends the new character to the sequence.
+\end{description}
+Each new character recomputes the whole window; the code does not cache intermediate results (a ``KV cache''), which
+is acceptable for a short context but wasteful for long outputs.
+
+% ---------------------------------------------------------------------
+\subsection{Section 3: Training}
+% ---------------------------------------------------------------------
+\subsubsection{\texttt{CKPT\_PATH}}
+\begin{lstlisting}
+CKPT_PATH = os.path.join("checkpoints", "shakespeare_gpt.pt")
+\end{lstlisting}
+The location where the best model is saved (a \emph{checkpoint}).
+
+\subsubsection{\texttt{get\_batch}}
+\begin{lstlisting}
+def get_batch(data, block_size, batch_size, device):
+    ix = torch.randint(len(data) - block_size - 1, (batch_size,))
+    x = torch.stack([data[i:i + block_size] for i in ix])
+    y = torch.stack([data[i + 1:i + block_size + 1] for i in ix])
+    return x.to(device), y.to(device)
+\end{lstlisting}
+Training examples are random windows of text.
+\begin{itemize}
+  \item \code{ix} contains \code{batch\_size} random start positions. \code{torch.randint(high, size)} draws from
+        $\{0,\dots,\text{high}-1\}$, so the largest start is $\text{len}-T-2$, and the last target slice ends at index
+        $\text{len}-1$: it never goes out of bounds. (One more start position would still be valid; the
+        ``$-1$'' is conservative and harmless.)
+  \item \code{x} stacks the windows $\mathrm{data}[i:i+T]$ into a tensor of shape $(B,T)$.
+  \item \code{y} is the \emph{same window shifted one character to the right}. For the text ``Citizen'':
+        \begin{center}\ttfamily
+        \begin{tabular}{@{}rcccccc@{}}
+        x: & C & i & t & i & z & e \\
+        y: & i & t & i & z & e & n
+        \end{tabular}
+        \end{center}
+        At each position the correct answer is the next character. One window therefore provides $T=256$ prediction
+        tasks, and a batch of $32$ windows provides $8192$.
+  \item \code{.to(device)} moves the tensors to the GPU if there is one.
+\end{itemize}
+
+\subsubsection{\texttt{estimate\_loss}}
+\begin{lstlisting}
+@torch.no_grad()
+def estimate_loss(model, splits, cfg, batch_size, device, amp_ctx, iters=50):
+    model.eval()
+    out = {}
+    for name, data in splits.items():
+        losses = torch.zeros(iters)
+        for k in range(iters):
+            x, y = get_batch(data, cfg.block_size, batch_size, device)
+            with amp_ctx:
+                _, loss = model(x, y)
+            losses[k] = loss.item()
+        out[name] = losses.mean().item()
+    model.train()
+    return out
+\end{lstlisting}
+The loss of a single batch is noisy, so the monitoring loss is the \emph{average over $50$ random batches}, computed
+separately for the training split and the validation split. The model is put in evaluation mode (dropout off) while
+measuring and switched back to training mode afterwards; \code{@torch.no\_grad()} avoids useless gradient
+bookkeeping. \code{amp\_ctx} is the mixed-precision context (Section~\ref{sec:amp}); \code{loss.item()} converts a
+one-element tensor into a Python number. The function returns a dictionary such as
+\code{\{"train": 1.07, "val": 1.47\}}.
+
+\subsubsection{\texttt{lr\_at}: the learning-rate schedule}
+\begin{lstlisting}
+def lr_at(step, args):
+    if step < args.warmup:
+        return args.lr * (step + 1) / args.warmup
+    progress = (step - args.warmup) / max(1, args.max_steps - args.warmup)
+    return args.lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress)))
+\end{lstlisting}
+The learning rate $\eta$ is the size of each weight update. With peak value $\eta_{\max}=3\cdot10^{-4}$, $W$ warm-up
+steps and $S$ total steps:
+\begin{equation}
+  \eta(t) =
+  \begin{cases}
+    \eta_{\max}\,\dfrac{t+1}{W} & t < W \quad\text{(linear warm-up)},\\[1.2ex]
+    \eta_{\max}\Bigl[\,0.1 + 0.9\cdot\tfrac12\bigl(1+\cos(\pi\,\rho)\bigr)\Bigr],\ \ \rho=\dfrac{t-W}{\max(1,S-W)} & t\ge W \quad\text{(cosine decay)}.
+  \end{cases}
+\end{equation}
+At the start the weights are random and the gradients unreliable, so a small step prevents early instability.
+After $W=100$ steps the rate reaches its peak, then follows a half cosine down to $10\%$ of the peak ($3\cdot10^{-5}$)
+so that late updates are small and the model settles into a good solution.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth, height=5.2cm, xlabel={training step}, ylabel={learning rate $(\times10^{-4})$},
+  xmin=0, xmax=3000, xtick={0,500,1000,1500,2000,2500,3000}, ymin=0, ymax=3.5, grid=major, grid style={black!10}, every axis plot/.append style={thick}]
+\addplot[accent, domain=0:100, samples=11] {3*(x+1)/100};
+\addplot[accent, domain=100:3000, samples=80] {3*(0.1+0.9*0.5*(1+cos(deg(pi*(x-100)/2900))))};
+\end{axis}
+\end{tikzpicture}
+\caption{Learning-rate schedule with the default settings ($W=100$, $S=3000$).}
+\end{figure}
+
+\subsubsection{\texttt{train}: setup}
+\begin{lstlisting}
+def train(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(1337)
+    tok, train_ids, val_ids = prepare_data()
+    cfg = GPTConfig(vocab_size=tok.vocab_size, block_size=args.block_size,
+                    n_layer=args.n_layer, n_head=args.n_head,
+                    n_embd=args.n_embd, dropout=args.dropout)
+    model = GPT(cfg).to(device)
+    print(f"device: {device} | parameters: {model.num_params() / 1e6:.1f}M")
+\end{lstlisting}
+The function selects the GPU if available (otherwise the much slower CPU) and fixes the random seed so that runs are
+reproducible. It loads the data, builds the configuration from the command-line arguments (the vocabulary size is
+taken from the tokenizer), creates the model and moves its parameters to the device.
+
+\subsubsection{\texttt{train}: mixed precision and the optimiser}\label{sec:amp}
+\begin{lstlisting}
+    use_amp = device == "cuda"
+    amp_ctx = (torch.autocast(device_type="cuda", dtype=torch.float16)
+               if use_amp else nullcontext())
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr,
+                            betas=(0.9, 0.95), weight_decay=0.1)
+    splits = {"train": train_ids, "val": val_ids}
+\end{lstlisting}
+\paragraph{Mixed precision.} On a GPU, arithmetic in 16-bit floating point (fp16) is much faster and uses half the
+memory of 32-bit. \code{torch.autocast} runs the heavy operations (matrix multiplications) in fp16 while keeping
+sensitive ones in fp32. fp16 has a small range, so very small gradients can \emph{underflow} to zero. The
+\code{GradScaler} multiplies the loss by a large factor $S$ before back-propagation (scaling all gradients by $S$)
+and removes it afterwards; if an overflow (infinity or NaN) is detected it skips that step and lowers $S$. The free
+Colab T4 GPU does not support bfloat16, which would not need scaling. On the CPU, \code{nullcontext()} and a disabled
+scaler make the same code run in plain fp32.
+
+\paragraph{AdamW.} The optimiser keeps, for each parameter $\theta$ with gradient $g_t$, moving averages of the
+gradient and of its square, and applies decoupled weight decay:
+\begin{align}
+  m_t &= \beta_1 m_{t-1} + (1-\beta_1)\,g_t, &
+  v_t &= \beta_2 v_{t-1} + (1-\beta_2)\,g_t^2,\\
+  \theta_t &= \theta_{t-1} - \eta_t\left(\frac{\hat m_t}{\sqrt{\hat v_t}+\varepsilon} + \lambda\,\theta_{t-1}\right), &&
+\end{align}
+where $\hat m_t,\hat v_t$ are bias-corrected averages, $(\beta_1,\beta_2)=(0.9,0.95)$ and the weight decay is
+$\lambda=0.1$. Dividing by $\sqrt{\hat v_t}$ gives every parameter its own step size. The decay term gently pulls
+weights toward zero, which discourages memorisation.
+
+\subsubsection{\texttt{train}: the loop}
+\begin{lstlisting}
+    best_val = float("inf")
+    t0 = time.time()
+    for step in range(args.max_steps + 1):
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step, args)
+
+        if step % args.eval_interval == 0 or step == args.max_steps:
+            losses = estimate_loss(model, splits, cfg, args.batch_size,
+                                   device, amp_ctx)
+            print(f"step {step:5d} | train {losses['train']:.4f} | "
+                  f"val {losses['val']:.4f} | {time.time() - t0:.0f}s")
+            if losses["val"] < best_val:
+                best_val = losses["val"]
+                os.makedirs(os.path.dirname(CKPT_PATH), exist_ok=True)
+                torch.save({"model": model.state_dict(), "cfg": cfg.__dict__,
+                            "chars": tok.chars, "step": step,
+                            "val_loss": best_val}, CKPT_PATH)
+        if step == args.max_steps:
+            break
+
+        x, y = get_batch(train_ids, cfg.block_size, args.batch_size, device)
+        with amp_ctx:
+            _, loss = model(x, y)
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(opt)
+        scaler.update()
+    print(f"best val loss: {best_val:.4f} (checkpoint: {CKPT_PATH})")
+\end{lstlisting}
+The loop runs $S+1$ iterations: evaluation happens at steps $0,250,500,\dots,3000$ and $S=3000$ weight updates are
+performed.
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Learning rate.} The rate of the current step is written into each parameter group of the optimiser.
+  \item \textbf{Evaluation and checkpoint.} Every \code{eval\_interval} steps (and at the end) the average training
+        and validation losses are printed. The model is saved \emph{only if the validation loss is the best so far}.
+        This protects against overfitting: the saved model is the one that generalises best, not the last one. The
+        checkpoint stores the weights (\code{state\_dict}), the configuration, the character list (needed to decode
+        the output), the step and the validation loss.
+  \item \textbf{One training step}, in five parts:
+  \begin{enumerate}[label=(\alph*),leftmargin=1.4em]
+    \item \code{get\_batch}: draw $B$ random windows with their shifted targets.
+    \item Forward pass under \code{amp\_ctx}: compute the predictions and the loss $\mathcal{L}$.
+    \item \code{zero\_grad(set\_to\_none=True)}: clear the gradients of the previous step (PyTorch accumulates them
+          otherwise); \code{set\_to\_none} is slightly faster than filling them with zeros.
+    \item \code{scaler.scale(loss).backward()}: \emph{back-propagation}. Automatic differentiation computes
+          $\partial\mathcal{L}/\partial\theta$ for all $85$ million parameters (multiplied by the loss scale).
+    \item \code{scaler.unscale\_(opt)} removes the loss scale so that the next line sees the true gradients;
+          \code{clip\_grad\_norm\_(\dots, 1.0)} then rescales the whole gradient vector $\vect{g}$ if its norm exceeds
+          $1$:
+          \begin{equation}
+            \vect{g}\leftarrow \vect{g}\cdot\min\!\Bigl(1,\frac{1}{\lVert\vect{g}\rVert_2}\Bigr).
+          \end{equation}
+          This stops a rare, unusually bad batch from producing a huge update.
+          Finally \code{scaler.step(opt)} performs the AdamW update (skipped on overflow) and
+          \code{scaler.update()} adjusts the loss scale.
+  \end{enumerate}
+\end{enumerate}
+
+% ---------------------------------------------------------------------
+\subsection{Section 4: Generation}
+% ---------------------------------------------------------------------
+\begin{lstlisting}
+def generate_text(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    ckpt = torch.load(CKPT_PATH, map_location=device)
+    cfg = GPTConfig(**ckpt["cfg"])
+    model = GPT(cfg).to(device)
+    model.load_state_dict(ckpt["model"])
+    tok = CharTokenizer("".join(ckpt["chars"]))
+    start = args.prompt or "\n"
+    idx = torch.tensor([tok.encode(start)], dtype=torch.long, device=device)
+    out = model.generate(idx, args.tokens, temperature=args.temperature,
+                         top_k=args.top_k)
+    print(tok.decode(out[0].tolist()))
+\end{lstlisting}
+\begin{enumerate}[leftmargin=1.6em]
+  \item \code{torch.load} reads the checkpoint; \code{map\_location} lets a model trained on a GPU be loaded on a CPU.
+  \item \code{GPTConfig(**ckpt["cfg"])} rebuilds \emph{exactly} the architecture that was trained: the dictionary
+        saved in the checkpoint is unpacked into keyword arguments.
+  \item \code{load\_state\_dict} copies the learned weights into the freshly created model.
+  \item The tokenizer is rebuilt from the saved character list. Because the list was sorted at training time, the
+        character-to-integer mapping is identical, which is essential.
+  \item The prompt (or a single newline if empty) is encoded, wrapped in a list to give a batch of size one, shape
+        $(1,T_0)$, and passed to \code{generate}.
+  \item The result's first (only) row is converted back to a Python list and decoded into text.
+\end{enumerate}
+
+% ---------------------------------------------------------------------
+\subsection{Command-line interface: \texttt{main}}
+% ---------------------------------------------------------------------
+\begin{lstlisting}
+def main():
+    p = argparse.ArgumentParser(description="...")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("train", help="train the model")
+    t.add_argument("--n_layer", type=int, default=12)
+    ...
+    t.set_defaults(func=train)
+    g = sub.add_parser("generate", help="sample text from the trained model")
+    ...
+    g.set_defaults(func=generate_text)
+    args = p.parse_args()
+    args.func(args)
+
+if __name__ == "__main__":
+    main()
+\end{lstlisting}
+\code{argparse} turns the command line into an \code{args} object. Two \emph{sub-commands} are defined; each sets the
+function to run (\code{set\_defaults(func=...)}), so \code{args.func(args)} calls \code{train} or
+\code{generate\_text}. The guard \code{if \_\_name\_\_ == "\_\_main\_\_"} runs \code{main()} only when the file is
+executed directly, not when it is imported.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{7.2cm}@{}}
+\toprule
+Command & Option (default) & Meaning \\
+\midrule
+\code{train} & \code{-{}-n\_layer} (12) & Depth: number of transformer blocks \\
+ & \code{-{}-n\_head} (8) & Attention heads \\
+ & \code{-{}-n\_embd} (768) & Width of each character vector \\
+ & \code{-{}-block\_size} (256) & Context length \\
+ & \code{-{}-dropout} (0.2) & Dropout probability \\
+ & \code{-{}-batch\_size} (32) & Windows of text per step \\
+ & \code{-{}-lr} (3e-4) & Peak learning rate \\
+ & \code{-{}-warmup} (100) & Warm-up steps \\
+ & \code{-{}-max\_steps} (3000) & Total training steps \\
+ & \code{-{}-eval\_interval} (250) & Steps between evaluations and checkpoints \\
+\midrule
+\code{generate} & \code{-{}-prompt} ("") & Text to start from \\
+ & \code{-{}-tokens} (500) & Number of characters to write \\
+ & \code{-{}-temperature} (0.8) & Randomness (lower = safer) \\
+ & \code{-{}-top\_k} (40) & Sample only among the $k$ likeliest characters \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% =====================================================================
+\section{The model in numbers}
+% =====================================================================
+\subsection{Where the parameters are}\label{sec:params}
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Component & Shape / formula & Parameters \\
+\midrule
+Token embedding (shared with output head) & $65\times768$ & 49\,920 \\
+Position embedding & $256\times768$ & 196\,608 \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Per block:}} \\
+LayerNorm 1 & $2\times768$ & 1\,536 \\
+Attention $q,k,v$ & $768\times2304+2304$ & 1\,771\,776 \\
+Attention output projection & $768\times768+768$ & 590\,592 \\
+LayerNorm 2 & $2\times768$ & 1\,536 \\
+MLP expansion & $768\times3072+3072$ & 2\,362\,368 \\
+MLP contraction & $3072\times768+768$ & 2\,360\,064 \\
+\textbf{One block} & & \textbf{7\,087\,872} \\
+\midrule
+12 blocks & $12\times7\,087\,872$ & 85\,054\,464 \\
+Final LayerNorm & $2\times768$ & 1\,536 \\
+Output head & tied to token embedding & 0 \\
+\midrule
+\textbf{Total} & & \textbf{85\,302\,528} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The $12$ blocks hold $99.7\%$ of the parameters, and the MLP holds about two thirds of each block. In 32-bit
+floating point the model weighs about $341$~MB, which is why the checkpoint is not stored on GitHub.
+
+\subsection{Cost of attention}
+The score matrix $\vect{Q}\vect{K}^{\top}$ has $T^2$ entries per head, so the time and memory of attention grow
+\emph{quadratically} with the context length: $O(T^2 C)$ per layer. With $T=256$ this is cheap; with contexts of tens
+of thousands of tokens it is the main bottleneck, which is why long-context models use special algorithms.
+
+\subsection{How much capacity compared to the data?}
+$85$~million parameters for $1.1$~million training characters is about $76$ parameters per character, so the model
+has enough capacity to memorise much of the corpus. The training results show exactly that.
+
+% =====================================================================
+\section{Training results}
+% =====================================================================
+The model was trained for $3000$ steps on a free Google Colab T4 GPU, in about $23$ minutes ($1372$~s).
+\begin{center}
+\begin{tabular}{@{}rcc@{}}
+\toprule
+Step & Training loss & Validation loss \\
+\midrule
+0 & 4.2653 & 4.2610 \\
+250 & 2.1760 & 2.2276 \\
+500 & 1.7060 & 1.8860 \\
+1000 & 1.3700 & 1.5909 \\
+1500 & 1.2005 & 1.5143 \\
+\textbf{2000} & 1.0781 & \textbf{1.4682} \\
+2500 & 0.9833 & 1.4840 \\
+3000 & 0.9261 & 1.5231 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.85\linewidth, height=6.2cm, xlabel={training step}, ylabel={loss},
+  xmin=0, xmax=3000, xtick={0,500,1000,1500,2000,2500,3000}, ymin=0.8, ymax=2.4, grid=major, grid style={black!10},
+  legend pos=north east, every axis plot/.append style={thick}]
+\addplot[blue!70!black, mark=*, mark size=1.4pt] coordinates {
+ (250,2.1760) (500,1.7060) (750,1.4924) (1000,1.3700) (1250,1.2712) (1500,1.2005)
+ (1750,1.1384) (2000,1.0781) (2250,1.0276) (2500,0.9833) (2750,0.9489) (3000,0.9261)};
+\addlegendentry{training}
+\addplot[accent, mark=*, mark size=1.4pt] coordinates {
+ (250,2.2276) (500,1.8860) (750,1.6971) (1000,1.5909) (1250,1.5436) (1500,1.5143)
+ (1750,1.4885) (2000,1.4682) (2250,1.4753) (2500,1.4840) (2750,1.5089) (3000,1.5231)};
+\addlegendentry{validation}
+\draw[dashed, black!50] (axis cs:2000,0.8) -- (axis cs:2000,2.4);
+\end{axis}
+\end{tikzpicture}
+\caption{Training and validation loss. The saved checkpoint is the one at step 2000.}
+\end{figure}
+
+\paragraph{Interpretation.}
+\begin{itemize}
+  \item Up to step $2000$ both losses fall: the model is learning general patterns of the language.
+  \item After step $2000$ the training loss keeps falling while the validation loss \emph{rises}. The model is
+        memorising passages of the training text instead of learning rules that transfer: this is
+        \emph{overfitting}, and the growing gap between the curves is its signature.
+  \item Because the code only saves a checkpoint when the validation loss improves, the final model is the step-2000
+        one ($1.4682$), and the extra training did not make the saved model worse.
+\end{itemize}
+
+\paragraph{Sample.} With the prompt \texttt{ROMEO:}, temperature $0.8$ and top-$k$ $40$:
+\begin{quote}\small\itshape
+ROMEO:\\
+Not thy ground; that love you have my breast\\
+And many mercy to the princes of this sea,\\
+And bid my heart and sweet death my hand\\
+To-morrow and my soul so wed to me;\\
+\dots
+\end{quote}
+The model has learned the format of a play (speaker names, verse lines), the vocabulary and the rhythm, but the
+sentences do not make sense, as expected for a character-level model trained on one megabyte of text.
+
+% =====================================================================
+\section{Using the code}
+% =====================================================================
+\begin{lstlisting}[language=bash,morekeywords={pip,python}]
+pip install -r requirements.txt
+
+# train the full model (use a GPU, for example the free Colab T4)
+python ShakespearGPT.py train
+
+# quick CPU smoke test with a tiny model
+python ShakespearGPT.py train --n_layer 2 --n_head 2 --n_embd 64 --block_size 64 --max_steps 100
+
+# write text with the best checkpoint
+python ShakespearGPT.py generate --prompt "ROMEO:" --tokens 500 --temperature 0.8 --top_k 40
+\end{lstlisting}
+
+% =====================================================================
+\section{Limitations and ideas for improvement}
+% =====================================================================
+\begin{itemize}
+  \item \textbf{Model too large for the data.} A smaller model (for example $6$ layers, width $384$, about $10$M
+        parameters), or stronger regularisation, would overfit less.
+  \item \textbf{More data.} Adding more of Shakespeare or other authors is the most reliable way to improve coherence.
+  \item \textbf{Sub-word tokens.} Byte-pair encoding would let the model predict words or word pieces instead of
+        single characters.
+  \item \textbf{Fixed context.} Learned absolute position embeddings limit the context to $256$ characters; relative
+        or rotary position encodings remove that limit.
+  \item \textbf{Slow generation.} A key-value cache would avoid recomputing the whole window for every new character.
+  \item \textbf{Hyper-parameters.} Learning rate, dropout and schedule were not tuned; a validation sweep could help.
+\end{itemize}
+
+% =====================================================================
+\appendix
+\section{Glossary}
+% =====================================================================
+\begin{description}[style=nextline,leftmargin=1.2em]
+  \item[Token] one unit of text read by the model; here a single character.
+  \item[Embedding] a learned vector of numbers that represents a token or a position.
+  \item[Logits] the raw scores output by the model before softmax.
+  \item[Softmax] the function that turns scores into positive probabilities that sum to one.
+  \item[Loss] a number measuring how wrong the predictions are; training tries to lower it.
+  \item[Gradient] the direction in which each parameter should change to lower the loss.
+  \item[Back-propagation] the algorithm that computes all gradients efficiently with the chain rule.
+  \item[Epoch / step] a step is one weight update on one batch; an epoch would be one full pass over the data.
+  \item[Overfitting] memorising the training data instead of learning general patterns: low training loss, high
+        validation loss.
+  \item[Dropout] randomly setting values to zero during training to reduce overfitting.
+  \item[Residual connection] adding a layer's input to its output, giving information and gradients a direct path.
+  \item[Checkpoint] a saved copy of the model's parameters.
+  \item[Autoregressive] producing a sequence one element at a time, each conditioned on the previous ones.
+\end{description}
+
+\end{document}

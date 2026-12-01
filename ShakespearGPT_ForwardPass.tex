@@ -1,0 +1,539 @@
+% ShakespearGPT - the forward pass explained step by step, with shapes and worked numbers.
+% Compile with:  pdflatex ShakespearGPT_ForwardPass.tex   (run twice for the table of contents)
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{hyperref}
+
+\definecolor{accent}{HTML}{7B1E3A}
+\definecolor{codebg}{HTML}{F6F7F9}
+\definecolor{codekw}{HTML}{0B5CAD}
+\definecolor{codecm}{HTML}{5C7A5C}
+\definecolor{codestr}{HTML}{A0522D}
+\definecolor{boxblue}{HTML}{DBE9F6}
+\definecolor{boxgreen}{HTML}{DFF1E3}
+\definecolor{boxamber}{HTML}{FBECCB}
+\definecolor{boxgrey}{HTML}{ECEFF1}
+
+\hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,
+  pdftitle={ShakespearGPT: the forward pass}}
+
+\lstdefinestyle{py}{
+  language=Python,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecm}\itshape,
+  stringstyle=\color{codestr},
+  backgroundcolor=\color{codebg},
+  frame=single, rulecolor=\color{boxgrey},
+  breaklines=true, columns=fullflexible, keepspaces=true,
+  showstringspaces=false, aboveskip=0.8em, belowskip=0.6em,
+  xleftmargin=0.5em, xrightmargin=0.5em
+}
+\lstset{style=py}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{3em}
+\setlength{\parskip}{0.55em}
+\setlist{itemsep=0.2em,topsep=0.3em}
+
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newcommand{\softmax}{\operatorname{softmax}}
+
+\newcommand{\callout}[2]{%
+  \par\medskip\noindent\colorbox{#1}{\parbox{\dimexpr\linewidth-2\fboxsep}{#2}}\par\medskip}
+
+\tikzset{
+  shp/.style={draw=black!60, rounded corners=3pt, fill=boxblue, minimum height=0.8cm,
+              text width=6.2cm, align=center, font=\small},
+  shpg/.style={shp, fill=boxgreen},
+  shpa/.style={shp, fill=boxamber},
+  arr/.style={-{Stealth[length=2mm]}, thick, black!70}
+}
+
+\title{\textbf{\color{accent} ShakespearGPT}\\[0.3em]
+  \large The forward pass, step by step: from characters to a next-character prediction}
+\author{Companion to the project documentation}
+\date{}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{What ``forward pass'' means}
+% =====================================================================
+A neural network has two phases. In the \emph{forward pass} the input travels through the layers and
+produces an output (here: a prediction). In the \emph{backward pass} the error of that prediction is
+sent back through the layers to compute how each weight should change. This document is only about the
+first phase: everything that happens when you call \code{model(idx, targets)}, which runs
+\code{GPT.forward} in \code{ShakespearGPT.py}.
+
+The whole forward pass is one idea repeated: \emph{start with a vector for each character, then let
+12 blocks repeatedly refine those vectors, then read a prediction off each vector}.
+
+\paragraph{The question the model answers.} Given the characters seen so far, which character comes
+next? For the text \code{ROMEO:} the model is asked, at the same time,
+\[
+  \text{``R''}\to\text{``O''},\qquad \text{``RO''}\to\text{``M''},\qquad \text{``ROM''}\to\text{``E''},\ \dots
+\]
+So a text window of $T$ characters produces $T$ predictions in a single forward pass.
+
+\paragraph{Notation used throughout.}
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Symbol & Meaning & Value in the code \\
+\midrule
+$B$ & batch size (independent text windows processed together) & \code{--batch\_size} \\
+$T$ & number of characters per window & 256 (\code{block\_size}) \\
+$C$ & embedding width (\code{n\_embd}) & 768 \\
+$V$ & vocabulary size (distinct characters) & 65 \\
+$H$ & number of attention heads (\code{n\_head}) & 8 \\
+$d$ & width of one head, $C/H$ & 96 \\
+$L$ & number of blocks (\code{n\_layer}) & 12 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% =====================================================================
+\section{The whole pipeline on one page}
+% =====================================================================
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.55cm]
+  \node[shp] (ids) {\textbf{idx}: integer character ids\\ shape $(B,T)$};
+  \node[shp, below=of ids] (emb) {Token embedding + position embedding\\ shape $(B,T,C)$};
+  \node[shpg, below=of emb] (blk) {\textbf{12 transformer blocks} (same structure,\\ different weights), shape stays $(B,T,C)$};
+  \node[shp, below=of blk] (lnf) {Final LayerNorm\\ shape $(B,T,C)$};
+  \node[shp, below=of lnf] (head) {Output layer (65 outputs per position)\\ \textbf{logits}, shape $(B,T,V)$};
+  \node[shpa, below=of head] (loss) {Cross-entropy against \textbf{targets} $(B,T)$\\ $\Rightarrow$ one number: the loss};
+  \foreach \a/\b in {ids/emb, emb/blk, blk/lnf, lnf/head, head/loss} \draw[arr] (\a) -- (\b);
+\end{tikzpicture}
+\caption{The forward pass from input to loss. Only the first and last tensors change shape; the
+12 blocks keep the shape $(B,T,C)$ so they can be stacked.}
+\end{figure}
+
+The code is short enough to show in full. Everything in this document explains these lines and the
+modules they call:
+\begin{lstlisting}
+def forward(self, idx, targets=None):
+    B, T = idx.shape
+    pos = torch.arange(T, device=idx.device)                 # 0, 1, ..., T-1
+    x = F.dropout(self.tok_emb(idx) + self.pos_emb(pos), self.cfg.dropout, self.training)
+    for block in self.blocks:                                # 12 times
+        x = block(x)
+    logits = self.head(self.ln_f(x))
+    loss = None
+    if targets is not None:
+        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+    return logits, loss
+\end{lstlisting}
+
+% =====================================================================
+\section{Step 1: from text to numbers}
+% =====================================================================
+\subsection{Characters become integers}
+Before the model runs, \code{CharTokenizer} has assigned an integer to each of the 65 distinct characters
+(sorted alphabetically). For instance \code{'\textbackslash n'}$\to 0$, \code{' '}$\to 1$, and so on.
+A window of text such as \code{ROMEO:} becomes a list of integers, and a batch of such windows becomes the
+integer tensor \code{idx} of shape $(B,T)$. A neural network cannot work with letters, only numbers, but
+these integers are only \emph{labels}: id 40 is not ``bigger'' or ``more'' than id 3.
+
+\subsection{Embeddings: an integer becomes a vector}
+An embedding table is a matrix with one row per possible input. Looking up character $c$ means
+\emph{reading row $c$}:
+\[
+  \vect{e}_c = W_{\text{tok}}[c] \in \mathbb{R}^{C},\qquad W_{\text{tok}}\in\mathbb{R}^{V\times C}\ (65\times 768).
+\]
+The 768 numbers of this row are \emph{learned} during training: characters used in similar ways (for
+example the vowels) end up with similar vectors. In code: \code{self.tok\_emb(idx)} maps shape $(B,T)$
+to $(B,T,C)$.
+
+\subsection{Positions}
+Attention (Section~\ref{sec:attn}) treats its inputs as an unordered set: it has no built-in idea that
+``R'' came before ``O''. The model therefore also receives the position of each character through a second
+table $W_{\text{pos}}\in\mathbb{R}^{T\times C}$ ($256\times768$), whose row $t$ is added to the character
+at position $t$:
+\[
+  \vect{x}_t^{(0)} = W_{\text{tok}}[\,\text{idx}_t\,] + W_{\text{pos}}[\,t\,].
+\]
+In code, \code{torch.arange(T)} produces $0,1,\dots,T-1$; \code{self.pos\_emb(pos)} has shape $(T,C)$ and
+PyTorch \emph{broadcasts} it over the batch dimension: the same position vectors are added to every
+window of the batch.
+\callout{boxblue}{\textbf{Result of step 1.} A tensor $\vect{x}^{(0)}$ of shape $(B,T,C)$: for every character
+of every window, a 768-number vector meaning ``this character, at this position''. Dropout then randomly
+zeroes a fraction of the numbers during training only (\code{self.training}); at generation time it is off.}
+
+% =====================================================================
+\section{Step 2: the transformer block}
+% =====================================================================
+The 12 blocks are identical in structure. Block $\ell$ receives $\vect{x}^{(\ell-1)}$ and returns
+$\vect{x}^{(\ell)}$, both of shape $(B,T,C)$:
+\begin{align}
+  \vect{u} &= \vect{x} + \mathrm{Attn}\bigl(\mathrm{LN}_1(\vect{x})\bigr) && \text{(characters exchange information)}\\
+  \vect{x}' &= \vect{u} + \mathrm{MLP}\bigl(\mathrm{LN}_2(\vect{u})\bigr) && \text{(each character processes it)}
+\end{align}
+which is exactly the two lines of \code{Block.forward}:
+\begin{lstlisting}
+x = x + self.attn(self.ln1(x))
+return x + self.mlp(self.ln2(x))
+\end{lstlisting}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.5cm, every node/.style={font=\small}]
+  \node (xin) {$\vect{x}$};
+  \node[draw, rounded corners, fill=boxgrey, right=1.0cm of xin, minimum width=1.5cm] (ln1) {LN$_1$};
+  \node[draw, rounded corners, fill=boxblue, right=0.6cm of ln1, minimum width=1.9cm] (att) {Attention};
+  \node[draw, circle, fill=boxamber, right=0.7cm of att, inner sep=1pt] (p1) {$+$};
+  \node[draw, rounded corners, fill=boxgrey, right=0.7cm of p1, minimum width=1.5cm] (ln2) {LN$_2$};
+  \node[draw, rounded corners, fill=boxgreen, right=0.6cm of ln2, minimum width=1.5cm] (mlp) {MLP};
+  \node[draw, circle, fill=boxamber, right=0.7cm of mlp, inner sep=1pt] (p2) {$+$};
+  \node[right=0.9cm of p2] (xout) {$\vect{x}'$};
+  \draw[arr] (xin) -- (ln1); \draw[arr] (ln1) -- (att); \draw[arr] (att) -- (p1);
+  \draw[arr] (p1) -- (ln2); \draw[arr] (ln2) -- (mlp); \draw[arr] (mlp) -- (p2); \draw[arr] (p2) -- (xout);
+  \draw[arr, accent] ($(xin.east)+(0.25,0)$) -- ++(0,0.9) -| (p1);
+  \draw[arr, accent] ($(p1.east)+(0.25,0)$) -- ++(0,-0.9) -| (p2);
+\end{tikzpicture}
+\caption{One block. The two red arrows are the \emph{residual connections}: the input is carried around each
+sub-layer and added back to its output.}
+\end{figure}
+
+\subsection{The residual stream}
+A useful mental picture: each character owns a 768-number \emph{notebook} that travels through all 12
+blocks. A block never rewrites the notebook; it \emph{adds} a small correction to it
+($\vect{x}\leftarrow\vect{x}+\Delta$). The attention sub-layer writes ``here is what I learned from the earlier
+characters'', the MLP sub-layer writes ``here is what I concluded''. After 12 blocks the notebook of the last
+character contains everything the model has worked out to predict what comes next.
+This also explains why residuals matter: the sum is a direct path from the embedding to the output, so
+information (and, in the backward pass, gradients) is never forced to survive 24 consecutive transformations.
+
+% ---------------------------------------------------------------------
+\subsection{Layer normalisation}
+% ---------------------------------------------------------------------
+Before each sub-layer, every character's vector is rescaled on its own (it does not mix characters
+or batch items). For a vector $\vect{x}=(x_1,\dots,x_C)$:
+\[
+  \mu=\frac1C\sum_i x_i,\qquad \sigma^2=\frac1C\sum_i (x_i-\mu)^2,\qquad
+  \mathrm{LN}(\vect{x})_i=\gamma_i\,\frac{x_i-\mu}{\sqrt{\sigma^2+\varepsilon}}+\beta_i .
+\]
+$\gamma,\beta$ are learned vectors of length $C$ (initially 1 and 0) and $\varepsilon=10^{-5}$ avoids a
+division by zero. The effect is that the numbers going into attention or the MLP always have mean 0 and
+variance 1, whatever scale the residual stream has reached after several blocks, which keeps training stable.
+
+\paragraph{Worked example} (with $C=4$ instead of 768, and $\gamma=1,\beta=0$). Take $\vect{x}=(2,-1,0,1)$.
+Then $\mu=0.5$, $\sigma^2=\frac{2.25+2.25+0.25+0.25}{4}=1.25$, $\sqrt{\sigma^2+\varepsilon}\approx1.118$, so
+\[
+  \mathrm{LN}(\vect{x})\approx(1.34,\,-1.34,\,-0.45,\,0.45).
+\]
+The result has mean 0 and variance 1; the ordering of the values is unchanged.
+
+% ---------------------------------------------------------------------
+\subsection{Causal self-attention}\label{sec:attn}
+% ---------------------------------------------------------------------
+This is the only place where characters interact. The intuition: each character asks a question
+(\emph{query}), every earlier character advertises what it holds (\emph{key}), the better a key matches the
+query the more attention it gets, and the character then collects a weighted mix of the \emph{values}
+of those characters.
+
+\subsubsection*{(a) Producing $q$, $k$, $v$}
+\code{self.qkv} is one linear layer $C\to 3C$ ($768\to2304$). Its output is cut in three equal parts:
+\begin{lstlisting}
+q, k, v = self.qkv(x).split(C, dim=2)      # three tensors of shape (B, T, C)
+\end{lstlisting}
+Mathematically $\vect{q}_t=W_Q\vect{x}_t+\vect{b}_Q$, and likewise for $k$ and $v$. Every character
+has its own $q$, $k$ and $v$, all computed by the \emph{same} three weight matrices.
+
+\subsubsection*{(b) Splitting into heads}
+One attention computation can focus on only one kind of relationship. With $H=8$ heads, the model runs 8
+independent attentions in parallel, each on a slice of $d=C/H=96$ numbers, so that different heads can
+specialise (for example ``the previous letter'', ``the start of the word'', ``the speaker's name'').
+The reshaping is pure bookkeeping:
+\begin{lstlisting}
+q = q.view(B, T, n_head, C // n_head).transpose(1, 2)
+\end{lstlisting}
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Operation & Shape \\
+\midrule
+output of \code{split} & $(B,\ T,\ 768)$ \\
+\code{.view(B, T, 8, 96)}: cut the 768 numbers into 8 groups of 96 & $(B,\ T,\ 8,\ 96)$ \\
+\code{.transpose(1, 2)}: bring the head axis forward & $(B,\ 8,\ T,\ 96)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+From now on the head axis behaves like an extra batch axis: each of the $B\times8$ pairs
+(window, head) is processed independently.
+
+\subsubsection*{(c) Scores: who is relevant to whom?}
+Within one head, the \emph{score} of character $t$ for character $s$ is the dot product of the query of $t$
+and the key of $s$, divided by $\sqrt d$:
+\[
+  S_{t,s}=\frac{\vect{q}_t\cdot\vect{k}_s}{\sqrt d}.
+\]
+A large dot product means the two vectors point in the same direction, i.e.\ the key matches the query.
+All scores of a head form a $T\times T$ matrix $S=QK^\top/\sqrt d$ (row $t$: ``what does character $t$ think
+of every character?''), so for the whole batch the scores have shape $(B,8,T,T)$.
+The division by $\sqrt d$ prevents large dot products (their size grows with $d$) from pushing the softmax
+below into a regime where one value takes all the weight and learning stalls.
+
+\subsubsection*{(d) The causal mask}
+During training the model sees a whole window at once, so character $t$ could ``peek'' at the answer
+(characters $t+1,\dots$). To forbid it, every score with $s>t$ is replaced by $-\infty$ before the softmax
+(\code{is\_causal=True}). The matrix $S$ becomes lower-triangular:
+\[
+  \begin{pmatrix}
+    S_{11} & -\infty & -\infty\\
+    S_{21} & S_{22} & -\infty\\
+    S_{31} & S_{32} & S_{33}
+  \end{pmatrix}.
+\]
+This is what makes the one-pass training valid: the prediction at position $t$ depends only on
+characters $1,\dots,t$, exactly as at generation time.
+
+\subsubsection*{(e) Softmax: scores become weights}
+Each row is passed through the softmax, which turns arbitrary numbers into positive weights that sum to 1:
+\[
+  A_{t,s}=\frac{e^{S_{t,s}}}{\sum_{s'\le t}e^{S_{t,s'}}}.
+\]
+Since $e^{-\infty}=0$, masked characters get weight exactly 0. $A_{t,s}$ reads: ``character $t$ takes
+a fraction $A_{t,s}$ of its information from character $s$''.
+
+\subsubsection*{(f) Weighted sum of the values}
+The output of the head for character $t$ is the average of the values weighted by those fractions:
+\[
+  \vect{y}_t=\sum_{s\le t}A_{t,s}\,\vect{v}_s,\qquad\text{i.e. } Y=AV .
+\]
+Shape: $(B,8,T,T)\times(B,8,T,96)\to(B,8,T,96)$.
+
+\paragraph{Fully worked example.} A single head, $T=3$ characters, $d=2$. Suppose the three characters have
+\[
+  Q=\begin{pmatrix}1&0\\0&1\\1&1\end{pmatrix},\quad
+  K=\begin{pmatrix}1&0\\1&1\\0&1\end{pmatrix},\quad
+  V=\begin{pmatrix}1&2\\3&0\\0&4\end{pmatrix}
+  \quad(\text{row }t=\text{character }t).
+\]
+\begin{enumerate}
+  \item Scores $S=QK^\top/\sqrt2$, with $\sqrt2\approx1.414$:
+  \[
+    S\approx\begin{pmatrix}0.71&0.71&0\\0&0.71&0.71\\0.71&1.41&0.71\end{pmatrix}.
+  \]
+  \item After the causal mask:
+  \[
+    \begin{pmatrix}0.71&-\infty&-\infty\\0&0.71&-\infty\\0.71&1.41&0.71\end{pmatrix}.
+  \]
+  \item Row-wise softmax. Row 1 has a single allowed entry, so its weight is 1. Row 2: $e^{0}=1$ and
+  $e^{0.71}\approx2.03$ give $1/3.03\approx0.33$ and $0.67$. Row 3: $2.03,\ 4.10,\ 2.03$ give $0.25,\ 0.50,\ 0.25$:
+  \[
+    A\approx\begin{pmatrix}1&0&0\\0.33&0.67&0\\0.25&0.50&0.25\end{pmatrix}.
+  \]
+  \item Output $Y=AV$. Character 1 can only see itself: $\vect{y}_1=(1,2)$. Character 2 mixes characters 1 and 2:
+  $0.33\cdot(1,2)+0.67\cdot(3,0)\approx(2.34,0.66)$. Character 3 mixes all three:
+  $0.25\cdot(1,2)+0.5\cdot(3,0)+0.25\cdot(0,4)=(1.75,1.5)$.
+\end{enumerate}
+Observe that character 3 gave the most weight (0.50) to character 2, because their query--key dot product was the
+largest. That is the entire mechanism; the real model does the same with $T=256$, $d=96$, 8 heads, and
+learned $q,k,v$.
+
+\subsubsection*{(g) Reassembling the heads and mixing}
+The 8 head outputs are glued back together and passed through a final linear layer:
+\begin{lstlisting}
+y = y.transpose(1, 2).contiguous().view(B, T, C)   # (B,8,T,96) -> (B,T,8,96) -> (B,T,768)
+return F.dropout(self.proj(y), self.dropout, self.training)
+\end{lstlisting}
+\code{self.proj} ($768\to768$) lets the heads' findings be combined, and its output is what is added to the
+residual stream. Summary of shapes inside attention:
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Tensor & Shape \\
+\midrule
+input $\mathrm{LN}_1(\vect{x})$ & $(B,T,768)$ \\
+$q,k,v$ after \code{qkv} + \code{split} & $3\times(B,T,768)$ \\
+$q,k,v$ per head & $3\times(B,8,T,96)$ \\
+scores / weights $A$ & $(B,8,T,T)$ \\
+$AV$ & $(B,8,T,96)$ \\
+heads merged & $(B,T,768)$ \\
+after \code{proj} & $(B,T,768)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+\callout{boxamber}{\textbf{Why \code{F.scaled\_dot\_product\_attention}?} It computes exactly steps (c)--(f), but
+in a fused GPU kernel that never writes the huge $(B,8,T,T)$ matrix to memory. The result is identical; only
+speed and memory change.}
+
+% ---------------------------------------------------------------------
+\subsection{The MLP}
+% ---------------------------------------------------------------------
+After attention, each character holds new information; the MLP processes it \emph{independently for every
+position} (no mixing between characters here):
+\[
+  \mathrm{MLP}(\vect{x})=W_2\,\mathrm{GELU}(W_1\vect{x}+\vect{b}_1)+\vect{b}_2,\qquad
+  W_1\in\mathbb{R}^{3072\times768},\ W_2\in\mathbb{R}^{768\times3072}.
+\]
+Shapes: $(B,T,768)\to(B,T,3072)\to(B,T,768)$. The expansion to $4C=3072$ gives the network a large
+workspace; GELU is a smooth non-linearity ($\mathrm{GELU}(x)\approx x$ for large positive $x$, $\approx0$ for
+large negative $x$, smooth around 0). Without a non-linearity, two stacked linear layers would collapse into a
+single one and the network could not represent anything complex. In the code:
+\begin{lstlisting}
+x = self.proj(F.gelu(self.fc(x)))
+\end{lstlisting}
+Roughly two thirds of the parameters of each block live in the MLP (4.7M of 7.1M).
+
+\subsection{Putting the block together: what one block costs}
+\begin{center}
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Part & Parameters & Computation \\
+\midrule
+$\mathrm{LN}_1$ & 1\,536 & per character \\
+\code{qkv} & $768\cdot2304+2304=1\,771\,776$ & per character \\
+\code{proj} (attention) & $768\cdot768+768=590\,592$ & per character \\
+attention scores/mix & 0 & grows as $T^2$ \\
+$\mathrm{LN}_2$ & 1\,536 & per character \\
+\code{fc} & $768\cdot3072+3072=2\,362\,368$ & per character \\
+\code{proj} (MLP) & $3072\cdot768+768=2\,360\,064$ & per character \\
+\midrule
+\textbf{Block total} & \textbf{7\,087\,872} & \\
+\bottomrule
+\end{tabular}
+\end{center}
+Twelve blocks hold $12\times7{,}087{,}872=85{,}054{,}464$ parameters, the rest of the 85{,}302{,}528 are the
+embeddings ($65\cdot768+256\cdot768=246{,}528$) and the final LayerNorm (1{,}536).
+
+% =====================================================================
+\section{Step 3: from vectors to predictions}
+% =====================================================================
+After the 12th block, each character's vector is normalised once more (\code{ln\_f}) and projected to the
+vocabulary size by \code{self.head}:
+\[
+  \text{logits}_t=W_{\text{head}}\,\mathrm{LN}_f(\vect{x}^{(12)}_t)\in\mathbb{R}^{65},\qquad
+  \text{shape }(B,T,V).
+\]
+A \emph{logit} is an unnormalised score: logit $j$ at position $t$ says how plausible character $j$ is as the
+\emph{next} character after position $t$. The head has no bias and its weight matrix is \emph{the same
+object} as the token embedding table (weight tying, \code{self.head.weight = self.tok\_emb.weight}):
+the row that describes character $j$ on input also acts as the detector for character $j$ on output. It
+saves $65\times768$ parameters and usually improves small models.
+
+Softmax turns logits $\vect{z}$ into probabilities:
+\[
+  p_j=\frac{e^{z_j}}{\sum_{k}e^{z_k}}.
+\]
+\textbf{Example} with only three characters and logits $\vect{z}=(2.0,\,1.0,\,0.1)$: $e^{z}\approx(7.39,\,2.72,\,1.11)$,
+sum $=11.21$, so $\vect{p}\approx(0.66,\,0.24,\,0.10)$.
+
+% =====================================================================
+\section{Step 4: the loss}
+% =====================================================================
+The targets are the same text shifted by one character (\code{get\_batch}): if \code{idx} is \code{Hell}, the
+targets are \code{ello}. At each position the loss looks at the probability the model assigned to the
+\emph{correct} next character $y_t$:
+\[
+  \mathcal{L}=-\frac{1}{BT}\sum_{b=1}^{B}\sum_{t=1}^{T}\log p_{b,t}\bigl[y_{b,t}\bigr].
+\]
+If the model gave the right character probability 1, the loss is 0; the lower that probability, the
+larger the loss. In the toy example above, if the correct character is the first one the loss is
+$-\ln0.66\approx0.42$; if it is the third one it is $-\ln0.10\approx2.30$.
+
+\paragraph{Reference value.} At initialisation the weights are tiny, so all 65 logits are near 0 and the
+distribution is almost uniform: $p\approx1/65$, hence $\mathcal{L}\approx\ln65=4.17$. This is the number the
+training log starts from. The trained model reached $1.47$ on validation text, i.e.\ it behaves as if it
+hesitated, on average, between $e^{1.47}\approx4.3$ equally likely characters.
+
+\paragraph{The reshaping.} \code{F.cross\_entropy} expects a list of predictions and a list of answers, so the
+code flattens the batch and time axes:
+\begin{lstlisting}
+logits.view(-1, 65)    # (B, T, 65) -> (B*T, 65)
+targets.view(-1)       # (B, T)     -> (B*T,)
+\end{lstlisting}
+\code{cross\_entropy} fuses the softmax and the $-\log$ in a numerically stable way, which is why
+the model returns logits and not probabilities.
+
+% =====================================================================
+\section{The complete trace with real shapes}
+% =====================================================================
+Following one training batch ($B$ windows) from start to finish:
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}rp{5.4cm}p{3.5cm}p{3.3cm}@{}}
+\toprule
+\# & Operation & Output shape & Meaning \\
+\midrule
+1 & \code{idx} & $(B,256)$ & integer ids \\
+2 & \code{tok\_emb(idx)} & $(B,256,768)$ & what each character is \\
+3 & \code{+ pos\_emb(pos)} & $(B,256,768)$ & plus where it is \\
+4 & \textbf{repeat 12 times:} & & \\
+4a & \quad \code{ln1} & $(B,256,768)$ & normalise \\
+4b & \quad \code{qkv} + split & $3\times(B,256,768)$ & queries, keys, values \\
+4c & \quad view + transpose & $3\times(B,8,256,96)$ & 8 heads \\
+4d & \quad $QK^\top/\sqrt d$, mask, softmax & $(B,8,256,256)$ & who attends to whom \\
+4e & \quad $AV$ & $(B,8,256,96)$ & gathered information \\
+4f & \quad merge heads, \code{proj} & $(B,256,768)$ & mixed result \\
+4g & \quad \code{x = x + \dots} & $(B,256,768)$ & residual add \\
+4h & \quad \code{ln2}, \code{fc}, GELU & $(B,256,3072)$ & expand \\
+4i & \quad \code{proj}, residual add & $(B,256,768)$ & shrink and add \\
+5 & \code{ln\_f} & $(B,256,768)$ & final normalisation \\
+6 & \code{head} & $(B,256,65)$ & logits \\
+7 & \code{cross\_entropy} & scalar & the loss \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% =====================================================================
+\section{The forward pass at generation time}
+% =====================================================================
+When writing text, \code{GPT.generate} calls the very same \code{forward} (with \code{targets=None}, so no loss),
+in evaluation mode (dropout off), and uses only part of the result:
+\begin{enumerate}
+  \item The current text (at most the last 256 characters) goes in: shape $(1,t)$ with $t\le256$.
+  \item The logits have shape $(1,t,65)$, but only the \emph{last} position is useful, since it is the only one
+        that has seen the whole text: \code{logits[:, -1, :]}.
+  \item Divide by the \emph{temperature}: $z_j/\tau$. Small $\tau$ sharpens the distribution (safer, more
+        repetitive); large $\tau$ flattens it (more surprising).
+  \item Optional \emph{top-$k$}: all logits outside the $k$ largest are set to $-\infty$, so rare nonsense
+        characters get probability 0.
+  \item Softmax, then \code{torch.multinomial} draws one character at random according to the probabilities.
+  \item The new character is appended to the text and the process restarts.
+\end{enumerate}
+Generating 1\,000 characters therefore means 1\,000 complete forward passes. That is also why the context is
+cropped to \code{block\_size}: the position table has only 256 rows, so the model cannot read position 257.
+
+% =====================================================================
+\section{Common questions}
+% =====================================================================
+\paragraph{Why do the blocks keep the same shape?} So that they can be stacked: the output of block $\ell$
+has exactly the shape the block $\ell+1$ expects, and the residual addition requires identical shapes.
+
+\paragraph{Where does the ``learning'' sit?} Only in the weights: the embedding tables, $W_Q,W_K,W_V$, the
+projections, the MLP matrices and the LayerNorm $\gamma,\beta$. The forward pass has no memory beyond its
+input: calling it twice with the same text and the same weights returns the same logits (with dropout off).
+
+\paragraph{Why can the model read 256 characters but write indefinitely?} It reads a sliding window: only the
+last 256 characters are fed back, older ones are forgotten.
+
+\paragraph{What is different between block 1 and block 12?} Nothing in the code, everything in the weights.
+Early blocks tend to learn local patterns (spelling, neighbouring letters), later blocks more global ones
+(structure of a line, who is speaking), but this specialisation is learned, not programmed.
+
+\paragraph{Is attention a lookup?} It is a \emph{soft} lookup: the query is compared to all keys, and
+instead of returning the best match, it returns a weighted blend of all matching values.
+
+\end{document}
